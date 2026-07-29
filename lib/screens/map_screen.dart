@@ -1,0 +1,413 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart' as ll;
+
+import '../models/nav_state.dart';
+import '../models/track.dart';
+import '../services/gpx_loader.dart';
+import '../services/incoming_gpx.dart';
+import '../services/position_tracker.dart';
+import '../widgets/instruction_banner.dart';
+import '../widgets/waypoint_banner.dart';
+
+enum ViewMode { northUp, trackUp, tilted3d }
+
+/// How long the map stays where the user put it after a manual pan/zoom
+/// before automatic follow takes over again.
+const kDefaultFollowResumeDelay = Duration(minutes: 2);
+
+class MapScreen extends StatefulWidget {
+  const MapScreen({
+    super.key,
+    this.followResumeDelay = kDefaultFollowResumeDelay,
+  });
+
+  /// Idle time after a manual map gesture before follow-mode resumes.
+  final Duration followResumeDelay;
+
+  @override
+  State<MapScreen> createState() => _MapScreenState();
+}
+
+class _MapScreenState extends State<MapScreen> {
+  final MapController _mapController = MapController();
+
+  Track? _track;
+  late final PositionTracker _tracker;
+  LocationUpdate? _fix;
+  ViewMode _viewMode = ViewMode.northUp;
+
+  /// While false the camera is left alone - the user has panned the map and
+  /// we don't want new fixes yanking it back.
+  bool _following = true;
+  Timer? _followResumeTimer;
+
+  NavState? get _navState => _fix?.nav;
+
+  @override
+  void initState() {
+    super.initState();
+
+    // Location runs from launch, with or without a route loaded - otherwise
+    // the map can't show you where you are until you've picked a GPX.
+    _tracker = PositionTracker();
+    _tracker.stream.listen(
+      (fix) {
+        setState(() => _fix = fix);
+        _updateCamera(fix);
+      },
+      onError: (err) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Location error: $err')),
+          );
+        }
+      },
+    );
+    _tracker.start();
+
+    // Routes opened from Files, an email attachment or the share sheet.
+    IncomingGpx.listen(_parseAndLoad);
+    IncomingGpx.takeLaunchFile().then((xml) {
+      if (xml != null) _parseAndLoad(xml);
+    });
+  }
+
+  @override
+  void dispose() {
+    _followResumeTimer?.cancel();
+    _tracker.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadGpx() async {
+    final result = await FilePicker.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['gpx'],
+    );
+    if (result == null || result.files.isEmpty) return;
+
+    try {
+      // readAsBytes() pulls the data on demand, so we don't have to ask the
+      // picker to buffer every picked file up front.
+      final bytes = await result.files.single.readAsBytes();
+      _parseAndLoad(utf8.decode(bytes));
+    } catch (e) {
+      _showError('Could not read file: $e');
+    }
+  }
+
+  void _parseAndLoad(String gpxXml) {
+    try {
+      _loadTrack(GpxLoader.parse(gpxXml));
+    } catch (e) {
+      _showError('Could not load GPX: $e');
+    }
+  }
+
+  void _showError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  void _loadTrack(Track track) {
+    _tracker.track = track;
+
+    // Showing the whole route is more useful than staying glued to a fix that
+    // may be nowhere near it, so pause follow-mode until the user recentres.
+    _followResumeTimer?.cancel();
+    _followResumeTimer = null;
+
+    setState(() {
+      _track = track;
+      _following = false;
+    });
+
+    final bounds = LatLngBounds.fromPoints(
+      track.points.map((p) => ll.LatLng(p.lat, p.lon)).toList(),
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _mapController.fitCamera(CameraFit.bounds(bounds: bounds, padding: const EdgeInsets.all(40)));
+    });
+  }
+
+  /// Follows your actual GPS position, not the projection onto the track -
+  /// projecting would drag the camera to a route that might be miles away.
+  void _updateCamera(LocationUpdate fix) {
+    if (!_following) return;
+
+    final target = ll.LatLng(fix.position.lat, fix.position.lon);
+
+    double rotation = 0;
+    if (_viewMode != ViewMode.northUp && fix.headingDegrees != null) {
+      rotation = -fix.headingDegrees!;
+    }
+
+    _mapController.moveAndRotate(target, _mapController.camera.zoom, rotation);
+  }
+
+  /// A manual pan/zoom suspends follow-mode; it comes back on its own once
+  /// the map has been left alone for [MapScreen.followResumeDelay].
+  void _onPositionChanged(MapCamera camera, bool hasGesture) {
+    if (!hasGesture) return;
+
+    _followResumeTimer?.cancel();
+    _followResumeTimer = Timer(widget.followResumeDelay, _resumeFollow);
+    if (_following) setState(() => _following = false);
+  }
+
+  void _resumeFollow() {
+    _followResumeTimer?.cancel();
+    _followResumeTimer = null;
+    if (!mounted) return;
+
+    setState(() => _following = true);
+    final fix = _fix;
+    if (fix != null) _updateCamera(fix);
+  }
+
+  /// Snap the camera back to the current fix and re-arm follow-mode straight
+  /// away, without waiting out the resume delay.
+  void _recentre() => _resumeFollow();
+
+  void _skipWaypoint() => _tracker.skipWaypoint();
+
+  void _cycleViewMode() {
+    setState(() {
+      _viewMode = switch (_viewMode) {
+        ViewMode.northUp => ViewMode.trackUp,
+        ViewMode.trackUp => ViewMode.tilted3d,
+        ViewMode.tilted3d => ViewMode.northUp,
+      };
+      if (_viewMode == ViewMode.northUp) {
+        _mapController.rotate(0);
+      }
+    });
+  }
+
+  String get _viewModeLabel => switch (_viewMode) {
+        ViewMode.northUp => 'North Up',
+        ViewMode.trackUp => 'Track Up',
+        ViewMode.tilted3d => '3D',
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final track = _track;
+
+    return Scaffold(
+      body: Stack(
+        children: [
+          _buildMap(track),
+
+          // Top controls: load GPX + cycle view mode.
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                children: [
+                  FloatingActionButton.small(
+                    heroTag: 'load',
+                    onPressed: _loadGpx,
+                    child: const Icon(Icons.folder_open),
+                  ),
+                  const SizedBox(width: 12),
+                  FloatingActionButton.extended(
+                    heroTag: 'mode',
+                    onPressed: _cycleViewMode,
+                    icon: const Icon(Icons.threed_rotation),
+                    label: Text(_viewModeLabel),
+                  ),
+                  const Spacer(),
+                  FloatingActionButton.small(
+                    heroTag: 'recentre',
+                    // No fix yet means there's nothing to centre on.
+                    onPressed: _fix == null ? null : _recentre,
+                    // Hollow crosshair while follow-mode is suspended.
+                    child: Icon(
+                      _following ? Icons.my_location : Icons.location_searching,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+          // Waypoint + turn-cue banners along the bottom of the screen.
+          Positioned(
+            left: 16,
+            right: 16,
+            bottom: 24,
+            child: _buildBanners(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Stacked in portrait; side by side in landscape, where vertical space is
+  /// scarce and there's width going spare.
+  Widget _buildBanners() {
+    final banners = <Widget>[
+      if (_fix?.waypoint != null)
+        WaypointBanner(progress: _fix!.waypoint!, onSkip: _skipWaypoint),
+      if (_navState != null)
+        InstructionBanner(
+          instruction: _navState!.instruction,
+          isOffRoute: _navState!.isOffRoute,
+        ),
+    ];
+
+    if (MediaQuery.orientationOf(context) == Orientation.portrait) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final (i, banner) in banners.indexed) ...[
+            if (i > 0) const SizedBox(height: 12),
+            banner,
+          ],
+        ],
+      );
+    }
+
+    return IntrinsicHeight(
+      child: Row(
+        // Equal heights, so a two-line waypoint box doesn't leave the turn
+        // cue floating at a different size beside it.
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final (i, banner) in banners.indexed) ...[
+            if (i > 0) const SizedBox(width: 12),
+            Expanded(child: banner),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMap(Track? track) {
+    final mapWidget = FlutterMap(
+      mapController: _mapController,
+      options: MapOptions(
+        initialCenter: const ll.LatLng(51.5, -0.1),
+        initialZoom: 13,
+        interactionOptions: const InteractionOptions(
+          flags: InteractiveFlag.all,
+        ),
+        onPositionChanged: _onPositionChanged,
+      ),
+      children: [
+        TileLayer(
+          // Swap for your own tile server / API key in production -
+          // the public OSM tile server has a usage policy and isn't
+          // meant for high-volume or commercial apps.
+          urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+          userAgentPackageName: 'tech.sailstudio.gpx_nav',
+        ),
+        if (track != null)
+          PolylineLayer(
+            polylines: [
+              Polyline(
+                points: track.points.map((p) => ll.LatLng(p.lat, p.lon)).toList(),
+                strokeWidth: 5,
+                color: Colors.blueAccent,
+              ),
+            ],
+          ),
+        // GPX waypoints, with the one we're heading for drawn larger.
+        if (track != null && track.waypoints.isNotEmpty)
+          CircleLayer(
+            circles: [
+              for (final (i, w) in track.waypoints.indexed)
+                CircleMarker(
+                  point: ll.LatLng(w.position.lat, w.position.lon),
+                  radius: i == _fix?.waypoint?.index ? 9 : 5,
+                  color: Colors.red,
+                  borderColor: Colors.white,
+                  borderStrokeWidth: 2,
+                ),
+            ],
+          ),
+        // Accuracy halo around the real GPS position.
+        if (_fix != null)
+          CircleLayer(
+            circles: [
+              CircleMarker(
+                point: ll.LatLng(_fix!.position.lat, _fix!.position.lon),
+                radius: _fix!.accuracyMeters,
+                useRadiusInMeter: true,
+                color: Colors.blue.withValues(alpha: 0.12),
+                borderColor: Colors.blue.withValues(alpha: 0.3),
+                borderStrokeWidth: 1,
+              ),
+            ],
+          ),
+        MarkerLayer(
+          markers: [
+            // Where you actually are.
+            if (_fix != null)
+              Marker(
+                point: ll.LatLng(_fix!.position.lat, _fix!.position.lon),
+                width: 22,
+                height: 22,
+                child: const _LocationDot(),
+              ),
+            // Where you are along the route - only meaningful once a track is
+            // loaded, and can be a long way from the dot if you're off route.
+            if (_navState != null)
+              Marker(
+                point: ll.LatLng(
+                  _navState!.projectedPosition.lat,
+                  _navState!.projectedPosition.lon,
+                ),
+                width: 40,
+                height: 40,
+                child: Transform.rotate(
+                  angle: (_navState!.headingDegrees ?? 0) * pi / 180,
+                  child: const Icon(Icons.navigation, color: Colors.blue, size: 36),
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+
+    if (_viewMode != ViewMode.tilted3d) return mapWidget;
+
+    // Cheap perspective tilt for a "3D" feel. This is a visual trick, not
+    // a real 3D renderer - flutter_map is a flat 2D tile map underneath.
+    // If you need genuine pitch/perspective tiles, swap flutter_map for
+    // maplibre_gl instead (see README).
+    return Transform(
+      alignment: Alignment.center,
+      transform: Matrix4.identity()
+        ..setEntry(3, 2, 0.0015)
+        ..rotateX(-1.0), // radians; tune tilt angle to taste
+      child: mapWidget,
+    );
+  }
+}
+
+/// The familiar "you are here" dot: solid blue with a white ring.
+class _LocationDot extends StatelessWidget {
+  const _LocationDot();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.blue,
+        shape: BoxShape.circle,
+        border: Border.all(color: Colors.white, width: 3),
+        boxShadow: const [
+          BoxShadow(color: Colors.black26, blurRadius: 4, offset: Offset(0, 1)),
+        ],
+      ),
+    );
+  }
+}
