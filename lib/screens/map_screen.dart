@@ -7,11 +7,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart' as ll;
 
+import '../models/auto_zoom_settings.dart';
 import '../models/nav_state.dart';
 import '../models/track.dart';
 import '../services/gpx_loader.dart';
 import '../services/incoming_gpx.dart';
 import '../services/position_tracker.dart';
+import '../widgets/auto_zoom_sheet.dart';
 import '../widgets/instruction_banner.dart';
 import '../widgets/waypoint_banner.dart';
 
@@ -46,6 +48,8 @@ class _MapScreenState extends State<MapScreen> {
   /// we don't want new fixes yanking it back.
   bool _following = true;
   Timer? _followResumeTimer;
+
+  AutoZoomSettings _autoZoom = const AutoZoomSettings();
 
   NavState? get _navState => _fix?.nav;
 
@@ -148,7 +152,33 @@ class _MapScreenState extends State<MapScreen> {
       rotation = -fix.headingDegrees!;
     }
 
-    _mapController.moveAndRotate(target, _mapController.camera.zoom, rotation);
+    _mapController.moveAndRotate(target, _zoomFor(fix), rotation);
+  }
+
+  /// Speed-linked zoom, or whatever zoom the map is already at when auto-zoom
+  /// is off or we have no speed to go on.
+  double _zoomFor(LocationUpdate fix) {
+    final current = _mapController.camera.zoom;
+    final speed = fix.speedMetersPerSecond;
+    if (!_autoZoom.enabled || speed == null) return current;
+
+    final wanted = _autoZoom.zoomFor(speed);
+    // Leave the map alone for changes too small to be worth a redraw.
+    return (wanted - current).abs() < kAutoZoomMinStep ? current : wanted;
+  }
+
+  void _openAutoZoomSheet() {
+    showAutoZoomSheet(
+      context,
+      settings: _autoZoom,
+      onChanged: (settings) {
+        setState(() => _autoZoom = settings);
+        // Apply the new curve straight away rather than at the next fix, so
+        // the effect of a slider is visible while you're dragging it.
+        final fix = _fix;
+        if (fix != null) _updateCamera(fix);
+      },
+    );
   }
 
   /// A manual pan/zoom suspends follow-mode; it comes back on its own once
@@ -224,6 +254,16 @@ class _MapScreenState extends State<MapScreen> {
                     label: Text(_viewModeLabel),
                   ),
                   const Spacer(),
+                  FloatingActionButton.small(
+                    heroTag: 'autozoom',
+                    onPressed: _openAutoZoomSheet,
+                    tooltip: 'Auto-zoom settings',
+                    // Muted while auto-zoom is switched off.
+                    backgroundColor: _autoZoom.enabled ? null : Colors.grey.shade300,
+                    foregroundColor: _autoZoom.enabled ? null : Colors.black45,
+                    child: const Icon(Icons.speed),
+                  ),
+                  const SizedBox(width: 12),
                   FloatingActionButton.small(
                     heroTag: 'recentre',
                     // No fix yet means there's nothing to centre on.

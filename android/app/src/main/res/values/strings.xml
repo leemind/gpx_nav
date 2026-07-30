@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Shown as the app's label in the "Open with" / share chooser. -->
+    <string name="open_gpx">Open route in GPX Nav</string>
+</resources>

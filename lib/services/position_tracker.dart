@@ -17,6 +17,11 @@ const double kOffRouteThresholdMeters = 40;
 /// noise, so we report no ETA rather than a wild one.
 const double kMinSpeedForEtaMetersPerSecond = 0.5;
 
+/// Below this speed, GPS course-over-ground is too noisy to trust (the
+/// device isn't reliably "pointing" anywhere), so we fall back to compass
+/// heading instead. ~2.5mph / walking pace.
+const double kMinSpeedForCogMps = 1.1;
+
 /// A single GPS fix, plus the navigation state derived from it once a track
 /// has been loaded. [nav] is null while we're just showing where you are.
 class LocationUpdate {
@@ -45,8 +50,12 @@ class LocationUpdate {
 /// can render directly. Runs with or without a track: set [track] when a GPX
 /// is loaded and subsequent fixes carry turn-by-turn state as well.
 class PositionTracker {
+  /// How long without a fix before we call it stopped.
+  static const _idleAfter = Duration(seconds: 8);
+
   StreamSubscription<Position>? _positionSub;
   StreamSubscription<CompassEvent>? _compassSub;
+  Timer? _idleTimer;
 
   final _controller = StreamController<LocationUpdate>.broadcast();
   Stream<LocationUpdate> get stream => _controller.stream;
@@ -67,7 +76,7 @@ class PositionTracker {
     _lastSegmentIndex = null;
     _waypointIndex = 0;
     final fix = _lastFix;
-    if (fix != null) _onPosition(fix);
+    if (fix != null) _emit(fix, _smoothedSpeed);
   }
 
   /// Manually advance to the next waypoint, for when you've passed one wide
@@ -78,7 +87,7 @@ class PositionTracker {
 
     _waypointIndex++;
     final fix = _lastFix;
-    if (fix != null) _onPosition(fix);
+    if (fix != null) _emit(fix, _smoothedSpeed);
   }
 
   Future<void> start() async {
@@ -108,11 +117,36 @@ class PositionTracker {
   void _onPosition(Position pos) {
     _lastFix = pos;
 
+    // A distance filter means the stream goes quiet when you stop moving, so
+    // the last speed would otherwise stand forever - and anything keyed off
+    // speed (ETAs, auto-zoom) would behave as if you were still riding.
+    _idleTimer?.cancel();
+    _idleTimer = Timer(_idleAfter, _markStopped);
+
+    _emit(pos, _updateSpeed(pos));
+  }
+
+  /// No fix for a while: you've stopped, whatever the last one said.
+  void _markStopped() {
+    final fix = _lastFix;
+    if (fix == null || _smoothedSpeed == 0) return;
+
+    _smoothedSpeed = 0;
+    _emit(fix, 0);
+  }
+
+  void _emit(Position pos, double? speed) {
     final raw = TrackPoint(pos.latitude, pos.longitude);
     // Prefer compass heading (works when stationary); fall back to GPS
     // course-over-ground if the compass stream isn't available.
-    final heading = _lastHeading ?? (pos.heading.isFinite ? pos.heading : null);
-    final speed = _updateSpeed(pos);
+    // final heading = _lastHeading ?? (pos.heading.isFinite ? pos.heading : null);
+
+    // Prefer GPS course-over-ground - it reflects actual direction of
+    // travel regardless of how the phone is physically mounted/oriented,
+    // which the compass can't guarantee. CoG is only reliable while
+    // moving though (geolocator returns it as NaN/garbage near-stationary),
+    // so fall back to compass heading below kMinSpeedForCogMps.
+    final heading = (pos.speed >= kMinSpeedForCogMps && pos.heading.isFinite) ? pos.heading : _lastHeading;
 
     // One projection onto the track per fix, shared by the turn cue and the
     // waypoint distance.
@@ -127,9 +161,7 @@ class PositionTracker {
         headingDegrees: heading,
         speedMetersPerSecond: speed,
         nav: track == null ? null : _navFor(track, raw, nearest!, heading),
-        waypoint: track == null
-            ? null
-            : _waypointProgress(track, raw, nearest!, speed),
+        waypoint: track == null ? null : _waypointProgress(track, raw, nearest!, speed),
       ),
     );
   }
@@ -163,8 +195,7 @@ class PositionTracker {
     double? distance;
     while (_waypointIndex < waypoints.length) {
       final wp = waypoints[_waypointIndex];
-      final remaining =
-          wp.distanceAlongTrackMeters - nearest.distanceAlongTrackMeters;
+      final remaining = wp.distanceAlongTrackMeters - nearest.distanceAlongTrackMeters;
 
       // Reached it, or rode past it on the route without ever getting inside
       // the arrival radius (wrong side of a dual carriageway, say).
@@ -177,9 +208,7 @@ class PositionTracker {
 
       // Distance along the route, not as the crow flies. Any detour back to
       // the route isn't counted - only what's left of the route itself.
-      distance = alongRoute
-          ? max(0.0, remaining)
-          : haversineMeters(raw, wp.position);
+      distance = alongRoute ? max(0.0, remaining) : haversineMeters(raw, wp.position);
       break;
     }
 
@@ -190,9 +219,7 @@ class PositionTracker {
       index: _waypointIndex,
       total: waypoints.length,
       distanceMeters: distance,
-      timeToGo: speed != null && speed >= kMinSpeedForEtaMetersPerSecond
-          ? Duration(seconds: (distance / speed).round())
-          : null,
+      timeToGo: speed != null && speed >= kMinSpeedForEtaMetersPerSecond ? Duration(seconds: (distance / speed).round()) : null,
     );
   }
 
@@ -208,8 +235,7 @@ class PositionTracker {
       segmentIndex: nearest.segmentIndex,
       distanceOffTrackMeters: nearest.distanceOffTrackMeters,
       distanceAlongTrackMeters: nearest.distanceAlongTrackMeters,
-      distanceRemainingMeters:
-          track.totalDistanceMeters - nearest.distanceAlongTrackMeters,
+      distanceRemainingMeters: track.totalDistanceMeters - nearest.distanceAlongTrackMeters,
       headingDegrees: heading,
       instruction: InstructionGenerator.generate(
         track,
@@ -226,11 +252,11 @@ class PositionTracker {
     if (permission == LocationPermission.denied) {
       permission = await Geolocator.requestPermission();
     }
-    return permission == LocationPermission.always ||
-        permission == LocationPermission.whileInUse;
+    return permission == LocationPermission.always || permission == LocationPermission.whileInUse;
   }
 
   void dispose() {
+    _idleTimer?.cancel();
     _positionSub?.cancel();
     _compassSub?.cancel();
     _controller.close();
