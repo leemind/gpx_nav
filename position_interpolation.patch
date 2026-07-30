@@ -1,0 +1,636 @@
+diff --git a/lib/screens/map_screen.dart b/lib/screens/map_screen.dart
+index 293b0e3..58564bb 100644
+--- a/lib/screens/map_screen.dart
++++ b/lib/screens/map_screen.dart
+@@ -4,14 +4,17 @@ import 'dart:math';
+ 
+ import 'package:file_picker/file_picker.dart';
+ import 'package:flutter/material.dart';
++import 'package:flutter/scheduler.dart';
+ import 'package:flutter_map/flutter_map.dart';
+ import 'package:latlong2/latlong.dart' as ll;
+ 
+ import '../models/auto_zoom_settings.dart';
+ import '../models/nav_state.dart';
+ import '../models/track.dart';
++import '../models/track_point.dart';
+ import '../services/gpx_loader.dart';
+ import '../services/incoming_gpx.dart';
++import '../services/position_interpolator.dart';
+ import '../services/position_tracker.dart';
+ import '../services/speed_limit_service.dart';
+ import '../widgets/auto_zoom_sheet.dart';
+@@ -56,6 +59,8 @@ class _MapScreenState extends State<MapScreen> {
+   late final SpeedLimitService _speedLimitService;
+   double? _speedLimitMph;
+ 
++  final PositionInterpolator _interpolator = PositionInterpolator();
++
+   NavState? get _navState => _fix?.nav;
+ 
+   /// Current speed in mph, for comparing against [_speedLimitMph] - the
+@@ -81,8 +86,17 @@ class _MapScreenState extends State<MapScreen> {
+     _tracker.stream.listen(
+       (fix) {
+         setState(() => _fix = fix);
+-        _updateCamera(fix);
+         _speedLimitService.onPosition(fix.position);
++        // Camera and marker updates now come from _LiveLocationLayer's own
++        // render loop, which reads through the interpolator - this just
++        // gives it a new real fix to estimate from/correct toward.
++        _interpolator.onFix(
++          rawPosition: fix.position,
++          speedMetersPerSecond: fix.speedMetersPerSecond,
++          headingDegrees: fix.headingDegrees,
++          track: _track,
++          distanceAlongTrackMeters: fix.nav?.distanceAlongTrackMeters,
++        );
+       },
+       onError: (err) {
+         if (mounted) {
+@@ -160,29 +174,30 @@ class _MapScreenState extends State<MapScreen> {
+     });
+   }
+ 
+-  /// Follows your actual GPS position, not the projection onto the track -
+-  /// projecting would drag the camera to a route that might be miles away.
+-  void _updateCamera(LocationUpdate fix) {
++  /// Follows your actual GPS position (smoothly interpolated between real
++  /// fixes), not the projection onto the track - projecting would drag the
++  /// camera to a route that might be miles away. Called by
++  /// [_LiveLocationLayer] on every render tick, not just on real fixes.
++  void _updateCameraTo(TrackPoint position, double? headingDegrees, double? speedMetersPerSecond) {
+     if (!_following) return;
+ 
+-    final target = ll.LatLng(fix.position.lat, fix.position.lon);
++    final target = ll.LatLng(position.lat, position.lon);
+ 
+     double rotation = 0;
+-    if (_viewMode != ViewMode.northUp && fix.headingDegrees != null) {
+-      rotation = -fix.headingDegrees!;
++    if (_viewMode != ViewMode.northUp && headingDegrees != null) {
++      rotation = -headingDegrees;
+     }
+ 
+-    _mapController.moveAndRotate(target, _zoomFor(fix), rotation);
++    _mapController.moveAndRotate(target, _zoomForSpeed(speedMetersPerSecond), rotation);
+   }
+ 
+   /// Speed-linked zoom, or whatever zoom the map is already at when auto-zoom
+   /// is off or we have no speed to go on.
+-  double _zoomFor(LocationUpdate fix) {
++  double _zoomForSpeed(double? speedMetersPerSecond) {
+     final current = _mapController.camera.zoom;
+-    final speed = fix.speedMetersPerSecond;
+-    if (!_autoZoom.enabled || speed == null) return current;
++    if (!_autoZoom.enabled || speedMetersPerSecond == null) return current;
+ 
+-    final wanted = _autoZoom.zoomFor(speed);
++    final wanted = _autoZoom.zoomFor(speedMetersPerSecond);
+     // Leave the map alone for changes too small to be worth a redraw.
+     return (wanted - current).abs() < kAutoZoomMinStep ? current : wanted;
+   }
+@@ -193,10 +208,9 @@ class _MapScreenState extends State<MapScreen> {
+       settings: _autoZoom,
+       onChanged: (settings) {
+         setState(() => _autoZoom = settings);
+-        // Apply the new curve straight away rather than at the next fix, so
+-        // the effect of a slider is visible while you're dragging it.
+-        final fix = _fix;
+-        if (fix != null) _updateCamera(fix);
++        // No need to force a camera refresh here - the render loop reads
++        // _autoZoom fresh every ~50ms, so a slider drag shows up on its own
++        // within a tick or two.
+       },
+     );
+   }
+@@ -216,9 +230,9 @@ class _MapScreenState extends State<MapScreen> {
+     _followResumeTimer = null;
+     if (!mounted) return;
+ 
++    // The render loop picks this up on its next tick (within ~50ms), so no
++    // need to force a camera move here.
+     setState(() => _following = true);
+-    final fix = _fix;
+-    if (fix != null) _updateCamera(fix);
+   }
+ 
+   /// Snap the camera back to the current fix and re-arm follow-mode straight
+@@ -398,46 +412,13 @@ class _MapScreenState extends State<MapScreen> {
+                 ),
+             ],
+           ),
+-        // Accuracy halo around the real GPS position.
+-        if (_fix != null)
+-          CircleLayer(
+-            circles: [
+-              CircleMarker(
+-                point: ll.LatLng(_fix!.position.lat, _fix!.position.lon),
+-                radius: _fix!.accuracyMeters,
+-                useRadiusInMeter: true,
+-                color: Colors.blue.withValues(alpha: 0.12),
+-                borderColor: Colors.blue.withValues(alpha: 0.3),
+-                borderStrokeWidth: 1,
+-              ),
+-            ],
+-          ),
+-        MarkerLayer(
+-          markers: [
+-            // Where you actually are.
+-            if (_fix != null)
+-              Marker(
+-                point: ll.LatLng(_fix!.position.lat, _fix!.position.lon),
+-                width: 22,
+-                height: 22,
+-                child: const _LocationDot(),
+-              ),
+-            // Where you are along the route - only meaningful once a track is
+-            // loaded, and can be a long way from the dot if you're off route.
+-            if (_navState != null)
+-              Marker(
+-                point: ll.LatLng(
+-                  _navState!.projectedPosition.lat,
+-                  _navState!.projectedPosition.lon,
+-                ),
+-                width: 40,
+-                height: 40,
+-                child: Transform.rotate(
+-                  angle: (_navState!.headingDegrees ?? 0) * pi / 180,
+-                  child: const Icon(Icons.navigation, color: Colors.blue, size: 36),
+-                ),
+-              ),
+-          ],
++        // Live "you are here" dot + on-route arrow, smoothly interpolated
++        // between GPS fixes - runs its own render loop, so it doesn't force
++        // the layers above to repaint every frame.
++        _LiveLocationLayer(
++          interpolator: _interpolator,
++          accuracyMeters: _fix?.accuracyMeters,
++          onFrame: _updateCameraTo,
+         ),
+       ],
+     );
+@@ -476,3 +457,143 @@ class _LocationDot extends StatelessWidget {
+     );
+   }
+ }
++
++/// Smoothly animates the "you are here" dot and the on-route nav arrow
++/// between real GPS fixes - phone GNSS chips typically only produce a fix
++/// once a second, which reads as jerky next to something like Google Maps.
++///
++/// Runs its own ticker and calls setState on itself only, not the parent -
++/// see [PositionInterpolator] for the dead-reckoning math. This means the
++/// tile/polyline/waypoint layers around it don't get rebuilt on every render
++/// tick, just this one small widget.
++class _LiveLocationLayer extends StatefulWidget {
++  final PositionInterpolator interpolator;
++  final double? accuracyMeters;
++
++  /// Called every render tick with the latest displayed raw position, so the
++  /// parent can drive the camera off the same smoothed data the dot uses.
++  final void Function(TrackPoint position, double? headingDegrees, double? speedMetersPerSecond) onFrame;
++
++  const _LiveLocationLayer({
++    required this.interpolator,
++    required this.accuracyMeters,
++    required this.onFrame,
++  });
++
++  @override
++  State<_LiveLocationLayer> createState() => _LiveLocationLayerState();
++}
++
++class _LiveLocationLayerState extends State<_LiveLocationLayer> with SingleTickerProviderStateMixin {
++  // ~20Hz: smooth enough to watch without redrawing (and burning battery) at
++  // a full 60fps for something that only moves a few metres between frames.
++  static const _renderInterval = Duration(milliseconds: 50);
++
++  // How far the displayed position eases toward the latest estimate on each
++  // render tick. Low enough to smooth GPS jitter and correction jumps when a
++  // real fix disagrees with the dead-reckoned guess; high enough not to
++  // visibly lag a moving vehicle.
++  static const _smoothingAlpha = 0.25;
++
++  late final Ticker _ticker;
++  DateTime _lastRender = DateTime.now();
++  TrackPoint? _displayedRaw;
++  TrackPoint? _displayedProjected;
++
++  @override
++  void initState() {
++    super.initState();
++    _ticker = createTicker(_onTick)..start();
++  }
++
++  @override
++  void dispose() {
++    _ticker.dispose();
++    super.dispose();
++  }
++
++  void _onTick(Duration _) {
++    final now = DateTime.now();
++    if (now.difference(_lastRender) < _renderInterval) return;
++    _lastRender = now;
++
++    final rawTarget = widget.interpolator.estimatedRawPosition(now);
++    if (rawTarget == null) return; // no fix yet
++
++    final projectedTarget = widget.interpolator.estimatedProjectedPosition(now);
++
++    final nextRaw = _eased(_displayedRaw, rawTarget);
++    final nextProjected =
++        projectedTarget == null ? null : _eased(_displayedProjected, projectedTarget);
++
++    setState(() {
++      _displayedRaw = nextRaw;
++      _displayedProjected = nextProjected;
++    });
++
++    widget.onFrame(
++      nextRaw,
++      widget.interpolator.lastHeadingDegrees,
++      widget.interpolator.lastSpeedMetersPerSecond,
++    );
++  }
++
++  TrackPoint _eased(TrackPoint? current, TrackPoint target) {
++    if (current == null) return target;
++    return TrackPoint(
++      current.lat + (target.lat - current.lat) * _smoothingAlpha,
++      current.lon + (target.lon - current.lon) * _smoothingAlpha,
++    );
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final raw = _displayedRaw;
++    if (raw == null) return const SizedBox.shrink();
++
++    final heading = widget.interpolator.lastHeadingDegrees;
++    final accuracy = widget.accuracyMeters;
++
++    return Stack(
++      fit: StackFit.expand,
++      children: [
++        if (accuracy != null)
++          CircleLayer(
++            circles: [
++              CircleMarker(
++                point: ll.LatLng(raw.lat, raw.lon),
++                radius: accuracy,
++                useRadiusInMeter: true,
++                color: Colors.blue.withValues(alpha: 0.12),
++                borderColor: Colors.blue.withValues(alpha: 0.3),
++                borderStrokeWidth: 1,
++              ),
++            ],
++          ),
++        MarkerLayer(
++          markers: [
++            // Where you actually are.
++            Marker(
++              point: ll.LatLng(raw.lat, raw.lon),
++              width: 22,
++              height: 22,
++              child: const _LocationDot(),
++            ),
++            // Where you are along the route - only present once a track is
++            // loaded, and can be a long way from the dot if you're off route.
++            if (_displayedProjected != null)
++              Marker(
++                point: ll.LatLng(_displayedProjected!.lat, _displayedProjected!.lon),
++                width: 40,
++                height: 40,
++                child: Transform.rotate(
++                  angle: (heading ?? 0) * pi / 180,
++                  child: const Icon(Icons.navigation, color: Colors.blue, size: 36),
++                ),
++              ),
++          ],
++        ),
++      ],
++    );
++  }
++}
+diff --git a/lib/services/position_interpolator.dart b/lib/services/position_interpolator.dart
+new file mode 100644
+index 0000000..c06b64e
+--- /dev/null
++++ b/lib/services/position_interpolator.dart
+@@ -0,0 +1,149 @@
++import 'dart:math';
++
++import '../models/track.dart';
++import '../models/track_point.dart';
++
++/// Estimates where you are between real GPS fixes, so the map can render
++/// smoothly rather than only updating once a second - roughly the ceiling
++/// for a phone's GNSS chip, and often worse under tree cover or in a cutting.
++///
++/// Two different things get estimated, because they answer different
++/// questions:
++/// - [estimatedRawPosition] is straight-line dead reckoning from the last
++///   fix's speed and heading: "where are you, really" - which might be off
++///   the loaded route.
++/// - [estimatedProjectedPosition] instead advances distance travelled along
++///   the *track*, then converts back to lat/lon via the track's own
++///   geometry - so it follows the road through bends rather than cutting
++///   across them. This is what keeps the turn-by-turn arrow moving smoothly
++///   through a tunnel or under trees, right up until the next fix corrects
++///   it. Falls back to the raw estimate when there's no track loaded, or the
++///   last fix wasn't associated with one.
++///
++/// Extrapolation is capped at [maxExtrapolation] past the last real fix -
++/// useful for a short gap in coverage, but indefinite extrapolation with no
++/// correction just drifts further from the truth the longer it runs, so past
++/// the cap the estimate holds still rather than keeps guessing.
++class PositionInterpolator {
++  final Duration maxExtrapolation;
++
++  PositionInterpolator({this.maxExtrapolation = const Duration(seconds: 15)});
++
++  TrackPoint? _rawPosition;
++  double? _speedMetersPerSecond;
++  double? _headingDegrees;
++  DateTime? _fixTime;
++
++  Track? _track;
++  double? _distanceAlongTrackAtFix;
++
++  double? get lastHeadingDegrees => _headingDegrees;
++  double? get lastSpeedMetersPerSecond => _speedMetersPerSecond;
++
++  /// Call on every real GPS fix. Pass [track]/[distanceAlongTrackMeters] as
++  /// null when no route is loaded, or the fix couldn't be projected onto one.
++  void onFix({
++    required TrackPoint rawPosition,
++    required double? speedMetersPerSecond,
++    required double? headingDegrees,
++    Track? track,
++    double? distanceAlongTrackMeters,
++    DateTime? now,
++  }) {
++    _rawPosition = rawPosition;
++    _speedMetersPerSecond = speedMetersPerSecond;
++    _headingDegrees = headingDegrees;
++    _track = track;
++    _distanceAlongTrackAtFix = distanceAlongTrackMeters;
++    _fixTime = now ?? DateTime.now();
++  }
++
++  /// Straight-line estimate of your actual position right now.
++  TrackPoint? estimatedRawPosition(DateTime now) {
++    final from = _rawPosition;
++    if (from == null) return null;
++
++    final distance = _extrapolationDistanceMeters(now);
++    final heading = _headingDegrees;
++    if (distance == null || distance <= 0 || heading == null) return from;
++
++    return _advanceStraightLine(from, heading, distance);
++  }
++
++  /// Estimate of your position projected onto the loaded track, walking
++  /// forward along its geometry. Falls back to [estimatedRawPosition] when
++  /// there's no track, or the last fix wasn't associated with one.
++  TrackPoint? estimatedProjectedPosition(DateTime now) {
++    final track = _track;
++    final startDistance = _distanceAlongTrackAtFix;
++    if (track == null || startDistance == null) return estimatedRawPosition(now);
++
++    final distance = _extrapolationDistanceMeters(now) ?? 0;
++    return _pointAtDistanceAlongTrack(track, startDistance + distance);
++  }
++
++  /// How far to project forward, in meters, given elapsed time since the
++  /// last fix and its speed - or null if we don't have enough to go on.
++  double? _extrapolationDistanceMeters(DateTime now) {
++    final fixTime = _fixTime;
++    final speed = _speedMetersPerSecond;
++    if (fixTime == null || speed == null || speed <= 0) return null;
++
++    var elapsed = now.difference(fixTime);
++    if (elapsed <= Duration.zero) return 0;
++    if (elapsed > maxExtrapolation) elapsed = maxExtrapolation;
++
++    return speed * elapsed.inMilliseconds / 1000;
++  }
++
++  TrackPoint _pointAtDistanceAlongTrack(Track track, double targetDistance) {
++    final cumulative = track.cumulativeDistanceMeters;
++    final points = track.points;
++
++    if (targetDistance <= 0) return points.first;
++    if (targetDistance >= cumulative.last) return points.last;
++
++    // cumulative is sorted ascending, so binary search for the segment
++    // targetDistance falls in.
++    var lo = 0, hi = cumulative.length - 1;
++    while (lo < hi) {
++      final mid = (lo + hi) >> 1;
++      if (cumulative[mid] < targetDistance) {
++        lo = mid + 1;
++      } else {
++        hi = mid;
++      }
++    }
++    final segmentEnd = lo.clamp(1, points.length - 1);
++    final segmentStart = segmentEnd - 1;
++
++    final segStart = cumulative[segmentStart];
++    final segEnd = cumulative[segmentEnd];
++    final segLength = segEnd - segStart;
++    final t = segLength <= 0 ? 0.0 : ((targetDistance - segStart) / segLength).clamp(0.0, 1.0);
++
++    final a = points[segmentStart];
++    final b = points[segmentEnd];
++    return TrackPoint(a.lat + (b.lat - a.lat) * t, a.lon + (b.lon - a.lon) * t);
++  }
++
++  /// Projects [from] forward by [distanceMeters] along [headingDegrees],
++  /// using the standard spherical "destination point given distance and
++  /// bearing" formula.
++  TrackPoint _advanceStraightLine(TrackPoint from, double headingDegrees, double distanceMeters) {
++    const earthRadiusMeters = 6371000.0;
++    final bearing = headingDegrees * pi / 180;
++    final lat1 = from.lat * pi / 180;
++    final lon1 = from.lon * pi / 180;
++    final angularDistance = distanceMeters / earthRadiusMeters;
++
++    final sinLat2 = sin(lat1) * cos(angularDistance) + cos(lat1) * sin(angularDistance) * cos(bearing);
++    final lat2 = asin(sinLat2.clamp(-1.0, 1.0));
++
++    final y = sin(bearing) * sin(angularDistance) * cos(lat1);
++    final x = cos(angularDistance) - sin(lat1) * sin(lat2);
++    final lon2 = lon1 + atan2(y, x);
++
++    return TrackPoint(lat2 * 180 / pi, lon2 * 180 / pi);
++  }
++}
+diff --git a/test/position_interpolator_test.dart b/test/position_interpolator_test.dart
+new file mode 100644
+index 0000000..ca31714
+--- /dev/null
++++ b/test/position_interpolator_test.dart
+@@ -0,0 +1,159 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:gpx_nav/models/track.dart';
++import 'package:gpx_nav/models/track_point.dart';
++import 'package:gpx_nav/services/position_interpolator.dart';
++
++void main() {
++  group('PositionInterpolator.estimatedRawPosition', () {
++    test('returns the fix position with no elapsed time', () {
++      final interpolator = PositionInterpolator();
++      const fixTime = 0;
++      final now = DateTime.fromMillisecondsSinceEpoch(fixTime);
++
++      interpolator.onFix(
++        rawPosition: const TrackPoint(51.500, -0.100),
++        speedMetersPerSecond: 10,
++        headingDegrees: 90, // due east
++        now: now,
++      );
++
++      final estimate = interpolator.estimatedRawPosition(now)!;
++      expect(estimate.lat, closeTo(51.500, 1e-6));
++      expect(estimate.lon, closeTo(-0.100, 1e-6));
++    });
++
++    test('moves roughly the right distance east after a few seconds', () {
++      final interpolator = PositionInterpolator();
++      final fixTime = DateTime.fromMillisecondsSinceEpoch(0);
++
++      interpolator.onFix(
++        rawPosition: const TrackPoint(51.500, -0.100),
++        speedMetersPerSecond: 20, // 20 m/s
++        headingDegrees: 90, // due east
++        now: fixTime,
++      );
++
++      final later = fixTime.add(const Duration(seconds: 5)); // -> 100m east
++      final estimate = interpolator.estimatedRawPosition(later)!;
++
++      final moved = haversineMeters(const TrackPoint(51.500, -0.100), estimate);
++      expect(moved, closeTo(100, 2));
++      // Heading east should increase longitude, not latitude.
++      expect(estimate.lat, closeTo(51.500, 0.0005));
++      expect(estimate.lon, greaterThan(-0.100));
++    });
++
++    test('extrapolation is capped at maxExtrapolation', () {
++      final interpolator = PositionInterpolator(maxExtrapolation: const Duration(seconds: 10));
++      final fixTime = DateTime.fromMillisecondsSinceEpoch(0);
++
++      interpolator.onFix(
++        rawPosition: const TrackPoint(51.500, -0.100),
++        speedMetersPerSecond: 20,
++        headingDegrees: 90,
++        now: fixTime,
++      );
++
++      final at10s = interpolator.estimatedRawPosition(fixTime.add(const Duration(seconds: 10)))!;
++      final at60s = interpolator.estimatedRawPosition(fixTime.add(const Duration(seconds: 60)))!;
++
++      // Past the cap, the estimate should stop advancing further.
++      expect(at60s.lat, closeTo(at10s.lat, 1e-9));
++      expect(at60s.lon, closeTo(at10s.lon, 1e-9));
++    });
++
++    test('holds still with zero speed', () {
++      final interpolator = PositionInterpolator();
++      final fixTime = DateTime.fromMillisecondsSinceEpoch(0);
++
++      interpolator.onFix(
++        rawPosition: const TrackPoint(51.500, -0.100),
++        speedMetersPerSecond: 0,
++        headingDegrees: 90,
++        now: fixTime,
++      );
++
++      final estimate = interpolator.estimatedRawPosition(fixTime.add(const Duration(seconds: 5)))!;
++      expect(estimate.lat, closeTo(51.500, 1e-9));
++      expect(estimate.lon, closeTo(-0.100, 1e-9));
++    });
++  });
++
++  group('PositionInterpolator.estimatedProjectedPosition', () {
++    test('walks forward along the track geometry, not straight-line', () {
++      // An L-shaped track: north for 100m, then east. A straight-line
++      // dead-reckoning estimate would cut the corner; the track-following
++      // estimate should not.
++      final track = Track.fromPoints([
++        const TrackPoint(51.500, -0.100),
++        const TrackPoint(51.5009, -0.100), // ~100m north
++        const TrackPoint(51.5009, -0.0988), // ~83m east from there
++      ]);
++
++      final interpolator = PositionInterpolator();
++      final fixTime = DateTime.fromMillisecondsSinceEpoch(0);
++
++      interpolator.onFix(
++        rawPosition: const TrackPoint(51.500, -0.100),
++        speedMetersPerSecond: 20,
++        headingDegrees: 0, // irrelevant to the track-following estimate
++        track: track,
++        distanceAlongTrackMeters: 90, // already most of the way up the first leg
++        now: fixTime,
++      );
++
++      // 3 seconds later at 20 m/s -> 60m further along the track: past the
++      // ~100m corner, so partway along the second (eastward) leg.
++      final later = fixTime.add(const Duration(seconds: 3));
++      final estimate = interpolator.estimatedProjectedPosition(later)!;
++
++      // Should have passed the corner (lat close to 51.5009) and moved east.
++      expect(estimate.lat, closeTo(51.5009, 0.0002));
++      expect(estimate.lon, greaterThan(-0.100));
++    });
++
++    test('falls back to the raw estimate when there is no track', () {
++      final interpolator = PositionInterpolator();
++      final fixTime = DateTime.fromMillisecondsSinceEpoch(0);
++
++      interpolator.onFix(
++        rawPosition: const TrackPoint(51.500, -0.100),
++        speedMetersPerSecond: 10,
++        headingDegrees: 90,
++        now: fixTime,
++      );
++
++      final later = fixTime.add(const Duration(seconds: 2));
++      final raw = interpolator.estimatedRawPosition(later);
++      final projected = interpolator.estimatedProjectedPosition(later);
++
++      expect(projected!.lat, closeTo(raw!.lat, 1e-9));
++      expect(projected.lon, closeTo(raw.lon, 1e-9));
++    });
++
++    test('does not run past the end of the track', () {
++      final track = Track.fromPoints([
++        const TrackPoint(51.500, -0.100),
++        const TrackPoint(51.501, -0.100),
++      ]);
++
++      final interpolator = PositionInterpolator();
++      final fixTime = DateTime.fromMillisecondsSinceEpoch(0);
++
++      interpolator.onFix(
++        rawPosition: const TrackPoint(51.501, -0.100),
++        speedMetersPerSecond: 50, // fast enough to overshoot the track's end
++        headingDegrees: 0,
++        track: track,
++        distanceAlongTrackMeters: track.totalDistanceMeters - 5,
++        now: fixTime,
++      );
++
++      final later = fixTime.add(const Duration(seconds: 5));
++      final estimate = interpolator.estimatedProjectedPosition(later)!;
++
++      expect(estimate.lat, closeTo(track.points.last.lat, 1e-9));
++      expect(estimate.lon, closeTo(track.points.last.lon, 1e-9));
++    });
++  });
++}
