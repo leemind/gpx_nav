@@ -14,6 +14,7 @@ import '../models/track.dart';
 import '../models/track_point.dart';
 import '../services/gpx_loader.dart';
 import '../services/incoming_gpx.dart';
+import '../services/persistent_tile_provider.dart';
 import '../services/position_interpolator.dart';
 import '../services/position_tracker.dart';
 import '../services/speed_limit_service.dart';
@@ -60,6 +61,11 @@ class _MapScreenState extends State<MapScreen> {
   double? _speedLimitMph;
 
   final PositionInterpolator _interpolator = PositionInterpolator();
+
+  // Built once, not in build() - reconstructing a tile provider on every
+  // rebuild is a real performance cost (it'd open a fresh connection to the
+  // tile server each time). See persistent_tile_provider.dart.
+  final PersistentTileProvider _tileProvider = PersistentTileProvider();
 
   NavState? get _navState => _fix?.nav;
 
@@ -387,6 +393,7 @@ class _MapScreenState extends State<MapScreen> {
           // meant for high-volume or commercial apps.
           urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
           userAgentPackageName: 'tech.sailstudio.gpx_nav',
+          tileProvider: _tileProvider,
         ),
         if (track != null)
           PolylineLayer(

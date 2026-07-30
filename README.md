@@ -59,6 +59,35 @@ versions in `pubspec.yaml` against current pub.dev listings before running.
 `geolocator` and `flutter_compass` both need these before the streams will
 emit anything on a real device.
 
+## Offline tile caching
+
+Map tiles you've already viewed are cached to persistent storage - see
+`lib/services/persistent_tile_provider.dart` and the `_tileProvider` field in
+`lib/screens/map_screen.dart`. It's a deliberately simple DIY `TileProvider`:
+a tile already on disk is used directly with no network request at all, so
+there's nothing to fail once it's cached; a tile you haven't seen before
+still needs one fetch the first time.
+
+An earlier attempt used [`flutter_map_tile_caching`](https://pub.dev/packages/flutter_map_tile_caching)
+(FMTC), a more full-featured plugin (bulk region pre-download, hit/miss
+stats, etc.), but its native ObjectBox dependency didn't build cleanly here
+and wasn't worth debugging blind. The DIY version trades that feature set
+for near-zero native surface area - just `dart:io` file reads/writes and
+Flutter's own stable image-decode API, plus `path_provider` (already a
+transitive dependency of `flutter_map` itself, so no new native risk) and
+`http` (already in use for the speed limit lookup). No GPL dependency either.
+
+Tiles never expire or get evicted automatically - the cache only grows.
+`PersistentTileProvider.clearCache()` and `.cacheSizeBytes()` exist for
+wiring up a manual "clear map cache" action in settings, whenever there is
+a settings screen to put one in.
+
+If you outgrow this (want to pre-download an entire planned route before a
+ride with no signal at all, say), FMTC's bulk-download feature is still the
+more complete answer to that specific problem - just worth testing its
+native build on a clean project first, in isolation, before pulling it back
+into this one.
+
 ## Things you'll likely want to tune
 
 - **Tile server**: the code points at `tile.openstreetmap.org` directly.
