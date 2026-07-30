@@ -4,14 +4,17 @@ import 'dart:math';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart' as ll;
 
 import '../models/auto_zoom_settings.dart';
 import '../models/nav_state.dart';
 import '../models/track.dart';
+import '../models/track_point.dart';
 import '../services/gpx_loader.dart';
 import '../services/incoming_gpx.dart';
+import '../services/position_interpolator.dart';
 import '../services/position_tracker.dart';
 import '../services/speed_limit_service.dart';
 import '../widgets/auto_zoom_sheet.dart';
@@ -56,6 +59,8 @@ class _MapScreenState extends State<MapScreen> {
   late final SpeedLimitService _speedLimitService;
   double? _speedLimitMph;
 
+  final PositionInterpolator _interpolator = PositionInterpolator();
+
   NavState? get _navState => _fix?.nav;
 
   /// Current speed in mph, for comparing against [_speedLimitMph] - the
@@ -81,8 +86,17 @@ class _MapScreenState extends State<MapScreen> {
     _tracker.stream.listen(
       (fix) {
         setState(() => _fix = fix);
-        _updateCamera(fix);
         _speedLimitService.onPosition(fix.position);
+        // Camera and marker updates now come from _LiveLocationLayer's own
+        // render loop, which reads through the interpolator - this just
+        // gives it a new real fix to estimate from/correct toward.
+        _interpolator.onFix(
+          rawPosition: fix.position,
+          speedMetersPerSecond: fix.speedMetersPerSecond,
+          headingDegrees: fix.headingDegrees,
+          track: _track,
+          distanceAlongTrackMeters: fix.nav?.distanceAlongTrackMeters,
+        );
       },
       onError: (err) {
         if (mounted) {
@@ -160,29 +174,30 @@ class _MapScreenState extends State<MapScreen> {
     });
   }
 
-  /// Follows your actual GPS position, not the projection onto the track -
-  /// projecting would drag the camera to a route that might be miles away.
-  void _updateCamera(LocationUpdate fix) {
+  /// Follows your actual GPS position (smoothly interpolated between real
+  /// fixes), not the projection onto the track - projecting would drag the
+  /// camera to a route that might be miles away. Called by
+  /// [_LiveLocationLayer] on every render tick, not just on real fixes.
+  void _updateCameraTo(TrackPoint position, double? headingDegrees, double? speedMetersPerSecond) {
     if (!_following) return;
 
-    final target = ll.LatLng(fix.position.lat, fix.position.lon);
+    final target = ll.LatLng(position.lat, position.lon);
 
     double rotation = 0;
-    if (_viewMode != ViewMode.northUp && fix.headingDegrees != null) {
-      rotation = -fix.headingDegrees!;
+    if (_viewMode != ViewMode.northUp && headingDegrees != null) {
+      rotation = -headingDegrees;
     }
 
-    _mapController.moveAndRotate(target, _zoomFor(fix), rotation);
+    _mapController.moveAndRotate(target, _zoomForSpeed(speedMetersPerSecond), rotation);
   }
 
   /// Speed-linked zoom, or whatever zoom the map is already at when auto-zoom
   /// is off or we have no speed to go on.
-  double _zoomFor(LocationUpdate fix) {
+  double _zoomForSpeed(double? speedMetersPerSecond) {
     final current = _mapController.camera.zoom;
-    final speed = fix.speedMetersPerSecond;
-    if (!_autoZoom.enabled || speed == null) return current;
+    if (!_autoZoom.enabled || speedMetersPerSecond == null) return current;
 
-    final wanted = _autoZoom.zoomFor(speed);
+    final wanted = _autoZoom.zoomFor(speedMetersPerSecond);
     // Leave the map alone for changes too small to be worth a redraw.
     return (wanted - current).abs() < kAutoZoomMinStep ? current : wanted;
   }
@@ -193,10 +208,9 @@ class _MapScreenState extends State<MapScreen> {
       settings: _autoZoom,
       onChanged: (settings) {
         setState(() => _autoZoom = settings);
-        // Apply the new curve straight away rather than at the next fix, so
-        // the effect of a slider is visible while you're dragging it.
-        final fix = _fix;
-        if (fix != null) _updateCamera(fix);
+        // No need to force a camera refresh here - the render loop reads
+        // _autoZoom fresh every ~50ms, so a slider drag shows up on its own
+        // within a tick or two.
       },
     );
   }
@@ -216,9 +230,9 @@ class _MapScreenState extends State<MapScreen> {
     _followResumeTimer = null;
     if (!mounted) return;
 
+    // The render loop picks this up on its next tick (within ~50ms), so no
+    // need to force a camera move here.
     setState(() => _following = true);
-    final fix = _fix;
-    if (fix != null) _updateCamera(fix);
   }
 
   /// Snap the camera back to the current fix and re-arm follow-mode straight
@@ -398,46 +412,13 @@ class _MapScreenState extends State<MapScreen> {
                 ),
             ],
           ),
-        // Accuracy halo around the real GPS position.
-        if (_fix != null)
-          CircleLayer(
-            circles: [
-              CircleMarker(
-                point: ll.LatLng(_fix!.position.lat, _fix!.position.lon),
-                radius: _fix!.accuracyMeters,
-                useRadiusInMeter: true,
-                color: Colors.blue.withValues(alpha: 0.12),
-                borderColor: Colors.blue.withValues(alpha: 0.3),
-                borderStrokeWidth: 1,
-              ),
-            ],
-          ),
-        MarkerLayer(
-          markers: [
-            // Where you actually are.
-            if (_fix != null)
-              Marker(
-                point: ll.LatLng(_fix!.position.lat, _fix!.position.lon),
-                width: 22,
-                height: 22,
-                child: const _LocationDot(),
-              ),
-            // Where you are along the route - only meaningful once a track is
-            // loaded, and can be a long way from the dot if you're off route.
-            if (_navState != null)
-              Marker(
-                point: ll.LatLng(
-                  _navState!.projectedPosition.lat,
-                  _navState!.projectedPosition.lon,
-                ),
-                width: 40,
-                height: 40,
-                child: Transform.rotate(
-                  angle: (_navState!.headingDegrees ?? 0) * pi / 180,
-                  child: const Icon(Icons.navigation, color: Colors.blue, size: 36),
-                ),
-              ),
-          ],
+        // Live "you are here" dot + on-route arrow, smoothly interpolated
+        // between GPS fixes - runs its own render loop, so it doesn't force
+        // the layers above to repaint every frame.
+        _LiveLocationLayer(
+          interpolator: _interpolator,
+          accuracyMeters: _fix?.accuracyMeters,
+          onFrame: _updateCameraTo,
         ),
       ],
     );
@@ -473,6 +454,146 @@ class _LocationDot extends StatelessWidget {
           BoxShadow(color: Colors.black26, blurRadius: 4, offset: Offset(0, 1)),
         ],
       ),
+    );
+  }
+}
+
+/// Smoothly animates the "you are here" dot and the on-route nav arrow
+/// between real GPS fixes - phone GNSS chips typically only produce a fix
+/// once a second, which reads as jerky next to something like Google Maps.
+///
+/// Runs its own ticker and calls setState on itself only, not the parent -
+/// see [PositionInterpolator] for the dead-reckoning math. This means the
+/// tile/polyline/waypoint layers around it don't get rebuilt on every render
+/// tick, just this one small widget.
+class _LiveLocationLayer extends StatefulWidget {
+  final PositionInterpolator interpolator;
+  final double? accuracyMeters;
+
+  /// Called every render tick with the latest displayed raw position, so the
+  /// parent can drive the camera off the same smoothed data the dot uses.
+  final void Function(TrackPoint position, double? headingDegrees, double? speedMetersPerSecond) onFrame;
+
+  const _LiveLocationLayer({
+    required this.interpolator,
+    required this.accuracyMeters,
+    required this.onFrame,
+  });
+
+  @override
+  State<_LiveLocationLayer> createState() => _LiveLocationLayerState();
+}
+
+class _LiveLocationLayerState extends State<_LiveLocationLayer> with SingleTickerProviderStateMixin {
+  // ~20Hz: smooth enough to watch without redrawing (and burning battery) at
+  // a full 60fps for something that only moves a few metres between frames.
+  static const _renderInterval = Duration(milliseconds: 50);
+
+  // How far the displayed position eases toward the latest estimate on each
+  // render tick. Low enough to smooth GPS jitter and correction jumps when a
+  // real fix disagrees with the dead-reckoned guess; high enough not to
+  // visibly lag a moving vehicle.
+  static const _smoothingAlpha = 0.25;
+
+  late final Ticker _ticker;
+  DateTime _lastRender = DateTime.now();
+  TrackPoint? _displayedRaw;
+  TrackPoint? _displayedProjected;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker(_onTick)..start();
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    super.dispose();
+  }
+
+  void _onTick(Duration _) {
+    final now = DateTime.now();
+    if (now.difference(_lastRender) < _renderInterval) return;
+    _lastRender = now;
+
+    final rawTarget = widget.interpolator.estimatedRawPosition(now);
+    if (rawTarget == null) return; // no fix yet
+
+    final projectedTarget = widget.interpolator.estimatedProjectedPosition(now);
+
+    final nextRaw = _eased(_displayedRaw, rawTarget);
+    final nextProjected =
+        projectedTarget == null ? null : _eased(_displayedProjected, projectedTarget);
+
+    setState(() {
+      _displayedRaw = nextRaw;
+      _displayedProjected = nextProjected;
+    });
+
+    widget.onFrame(
+      nextRaw,
+      widget.interpolator.lastHeadingDegrees,
+      widget.interpolator.lastSpeedMetersPerSecond,
+    );
+  }
+
+  TrackPoint _eased(TrackPoint? current, TrackPoint target) {
+    if (current == null) return target;
+    return TrackPoint(
+      current.lat + (target.lat - current.lat) * _smoothingAlpha,
+      current.lon + (target.lon - current.lon) * _smoothingAlpha,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final raw = _displayedRaw;
+    if (raw == null) return const SizedBox.shrink();
+
+    final heading = widget.interpolator.lastHeadingDegrees;
+    final accuracy = widget.accuracyMeters;
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (accuracy != null)
+          CircleLayer(
+            circles: [
+              CircleMarker(
+                point: ll.LatLng(raw.lat, raw.lon),
+                radius: accuracy,
+                useRadiusInMeter: true,
+                color: Colors.blue.withValues(alpha: 0.12),
+                borderColor: Colors.blue.withValues(alpha: 0.3),
+                borderStrokeWidth: 1,
+              ),
+            ],
+          ),
+        MarkerLayer(
+          markers: [
+            // Where you actually are.
+            Marker(
+              point: ll.LatLng(raw.lat, raw.lon),
+              width: 22,
+              height: 22,
+              child: const _LocationDot(),
+            ),
+            // Where you are along the route - only present once a track is
+            // loaded, and can be a long way from the dot if you're off route.
+            if (_displayedProjected != null)
+              Marker(
+                point: ll.LatLng(_displayedProjected!.lat, _displayedProjected!.lon),
+                width: 40,
+                height: 40,
+                child: Transform.rotate(
+                  angle: (heading ?? 0) * pi / 180,
+                  child: const Icon(Icons.navigation, color: Colors.blue, size: 36),
+                ),
+              ),
+          ],
+        ),
+      ],
     );
   }
 }
