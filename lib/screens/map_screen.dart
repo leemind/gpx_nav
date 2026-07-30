@@ -13,8 +13,10 @@ import '../models/track.dart';
 import '../services/gpx_loader.dart';
 import '../services/incoming_gpx.dart';
 import '../services/position_tracker.dart';
+import '../services/speed_limit_service.dart';
 import '../widgets/auto_zoom_sheet.dart';
 import '../widgets/instruction_banner.dart';
+import '../widgets/speed_limit_badge.dart';
 import '../widgets/waypoint_banner.dart';
 
 enum ViewMode { northUp, trackUp, tilted3d }
@@ -51,7 +53,17 @@ class _MapScreenState extends State<MapScreen> {
 
   AutoZoomSettings _autoZoom = const AutoZoomSettings();
 
+  late final SpeedLimitService _speedLimitService;
+  double? _speedLimitMph;
+
   NavState? get _navState => _fix?.nav;
+
+  /// Current speed in mph, for comparing against [_speedLimitMph] - the
+  /// tracker reports speed in m/s (SI, matches geolocator).
+  double? get _currentSpeedMph {
+    final mps = _fix?.speedMetersPerSecond;
+    return mps == null ? null : mps * 2.2369362921;
+  }
 
   @override
   void initState() {
@@ -60,10 +72,17 @@ class _MapScreenState extends State<MapScreen> {
     // Location runs from launch, with or without a route loaded - otherwise
     // the map can't show you where you are until you've picked a GPX.
     _tracker = PositionTracker();
+
+    _speedLimitService = SpeedLimitService();
+    _speedLimitService.limitMphStream.listen((limit) {
+      if (mounted) setState(() => _speedLimitMph = limit);
+    });
+
     _tracker.stream.listen(
       (fix) {
         setState(() => _fix = fix);
         _updateCamera(fix);
+        _speedLimitService.onPosition(fix.position);
       },
       onError: (err) {
         if (mounted) {
@@ -86,6 +105,7 @@ class _MapScreenState extends State<MapScreen> {
   void dispose() {
     _followResumeTimer?.cancel();
     _tracker.dispose();
+    _speedLimitService.dispose();
     super.dispose();
   }
 
@@ -254,6 +274,11 @@ class _MapScreenState extends State<MapScreen> {
                     label: Text(_viewModeLabel),
                   ),
                   const Spacer(),
+                  SpeedLimitBadge(
+                    limitMph: _speedLimitMph,
+                    currentSpeedMph: _currentSpeedMph,
+                  ),
+                  const SizedBox(width: 12),
                   FloatingActionButton.small(
                     heroTag: 'autozoom',
                     onPressed: _openAutoZoomSheet,
