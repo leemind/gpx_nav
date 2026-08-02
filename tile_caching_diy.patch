@@ -64,7 +64,7 @@ index 58564bb..e742680 100644
    /// Current speed in mph, for comparing against [_speedLimitMph] - the
 @@ -387,6 +393,7 @@ class _MapScreenState extends State<MapScreen> {
            // meant for high-volume or commercial apps.
-           urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+           urlTemplate: 'https://api.maptiler.com/maps/streets-v4/{z}/{x}/{y}.png?key=sdPTabXH0tyXlzma5kCR',
            userAgentPackageName: 'tech.sailstudio.gpx_nav',
 +          tileProvider: _tileProvider,
          ),

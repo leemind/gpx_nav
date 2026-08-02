@@ -339,8 +339,7 @@ class _MapScreenState extends State<MapScreen> {
   /// scarce and there's width going spare.
   Widget _buildBanners() {
     final banners = <Widget>[
-      if (_fix?.waypoint != null)
-        WaypointBanner(progress: _fix!.waypoint!, onSkip: _skipWaypoint),
+      if (_fix?.waypoint != null) WaypointBanner(progress: _fix!.waypoint!, onSkip: _skipWaypoint),
       if (_navState != null)
         InstructionBanner(
           instruction: _navState!.instruction,
@@ -391,7 +390,7 @@ class _MapScreenState extends State<MapScreen> {
           // Swap for your own tile server / API key in production -
           // the public OSM tile server has a usage policy and isn't
           // meant for high-volume or commercial apps.
-          urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+          urlTemplate: 'https://api.maptiler.com/maps/streets-v4/{z}/{x}/{y}.png?key=sdPTabXH0tyXlzma5kCR',
           userAgentPackageName: 'tech.sailstudio.gpx_nav',
           tileProvider: _tileProvider,
         ),
@@ -530,8 +529,7 @@ class _LiveLocationLayerState extends State<_LiveLocationLayer> with SingleTicke
     final projectedTarget = widget.interpolator.estimatedProjectedPosition(now);
 
     final nextRaw = _eased(_displayedRaw, rawTarget);
-    final nextProjected =
-        projectedTarget == null ? null : _eased(_displayedProjected, projectedTarget);
+    final nextProjected = projectedTarget == null ? null : _eased(_displayedProjected, projectedTarget);
 
     setState(() {
       _displayedRaw = nextRaw;
